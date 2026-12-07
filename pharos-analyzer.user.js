@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ファロス計測アナライザー
 // @namespace    https://github.com/foxnine101-ux/pharos-analyzer
-// @version      0.4.2
+// @version      0.4.3
 // @description  やっぱROのファロス燈台マッピングで、階ごと・ルートごとの所要時間を記録して分析する
 // @updateURL    https://foxnine101-ux.github.io/pharos-analyzer-dist/pharos-analyzer.user.js
 // @downloadURL  https://foxnine101-ux.github.io/pharos-analyzer-dist/pharos-analyzer.user.js
@@ -22,6 +22,15 @@
   const ROUTE_COUNT = 12;
   const MAP_TYPES = ['four', 'five', 'six', 'seven', 'eight'];
   const MAP_LABEL = { four: 'WP4', five: 'WP5', six: 'WP6', seven: 'WP7', eight: 'WP8', other: 'その他' };
+
+  // ---- 目標ペース ----
+  // 制限時間は60分だが、リザルトまで行かないと強制で戻されるため「58分までに50F到達」を目標にする。
+  // 50F到達までに通る49階のうち、5の倍数のボス階(9階)はすぐ終わる前提で除き、通常階40階で割る。
+  const TARGET_SEC = 58 * 60;                                   // 目標: この秒数までに50F到達（変えるときはここだけ）
+  const BOSS_EVERY = 5;                                         // 5の倍数の階はボス階
+  const GOAL_FLOOR = 50;
+  const NORMAL_FLOOR_COUNT = 40;                                // 1〜49階のうちボス階(5,10,…,45)を除いた階数
+  const REQUIRED_LAP_SEC = TARGET_SEC / NORMAL_FLOOR_COUNT;     // 必要平均ラップ = 87秒
 
   const DEFAULT_OPTS = {
     batchMs: 700,          // この時間内に起きた変化はまとめて判定（DBは列ごとにバラバラ届くため）
@@ -234,10 +243,15 @@
       if (prev && (forced || (auto && !(ov[r.key] && ov[r.key].mergePrev === false)))) {
         Object.entries(r.checks).forEach(([room, t]) => { if (!prev.checks[room]) prev.checks[room] = t; });
         prev.lastT = Math.max(prev.lastT, r.lastT);
+        prev.endT = r.endT; // 前の階の終わりは「2回目のリセット」（吸収した区間の終わり）
         prev.merged.push({ key: r.key, rooms: Object.keys(r.checks).map(Number), auto: !forced });
         return;
       }
-      if (n === 0 && !r.bulkT) return; // 何もしていない区間は捨てる
+      if (n === 0 && !r.bulkT) { // 何もしていない区間は捨てる
+        // 捨てた区間の時間は直前の階に渡す（次の区間があるときだけ。最後の空区間は「まだ始まっていない階」なので渡さない）
+        if (prev && r.endT != null) prev.endT = r.endT;
+        return;
+      }
       merged.push(r);
     });
 
@@ -265,7 +279,9 @@
       return {
         idx, key: r.key, start: r.start, endT: r.endT, cause: r.cause, floor, mapType,
         mapLabel: MAP_LABEL[mapType] || mapType,
-        duration: (r.lastT - r.start) / 1000, checks, doneRooms, bulk: !!r.bulkT,
+        duration: (r.lastT - r.start) / 1000,
+        lap: r.endT != null ? (r.endT - r.start) / 1000 : null, // ラップ = 区切り→次の区切り（最終区間は null）
+        checks, doneRooms, bulk: !!r.bulkT,
         partialStart: r.partialStart, merged: r.merged, excluded: !!override.exclude, routeStats,
         floorEdited: override.floor != null, routesFallback,
       };
@@ -299,6 +315,45 @@
     return out;
   }
 
+  // ---- 遅れているルート（ラップ＝区切りからの到達時間をもとに） ----
+  // aggregate の結果から、マップ型ごとに「ルート別の平均到達時間(fromStart)」が全体平均より遅いルートを、
+  // 超過秒数の大きい順に返す。全体平均は渡された集計の各ルート平均の単純平均。
+  // 完了したルートだけを対象にするため、aggregate は includeIncomplete:false で作ったものを渡す。
+  // （ルート平均画面の「全体比」は「未完了も含める」ON だと未完了込みの平均なので、そのときは一致しない）
+  function laggingRoutes(agg) {
+    const by = {};
+    (agg || []).forEach((a) => { (by[a.mapType] = by[a.mapType] || []).push(a); });
+    return Object.keys(by).sort((p, q) => MAP_TYPES.indexOf(p) - MAP_TYPES.indexOf(q)).map((mt) => {
+      const list = by[mt];
+      const avgAll = list.reduce((s, a) => s + a.avg, 0) / list.length;
+      const routes = list.filter((a) => a.avg > avgAll)
+        .map((a) => ({ route: a.route, avg: a.avg, excess: a.avg - avgAll, n: a.n, rooms: a.rooms }))
+        .sort((p, q) => (q.excess - p.excess) || (p.route - q.route));
+      return { mapType: mt, mapLabel: MAP_LABEL[mt] || mt, avgAll, routes };
+    });
+  }
+
+  // 計測中用: 今のセッションの中で、いまと同じマップ型を「前回」回った区間で遅れがちだったルート。
+  //  results = 今のセッションの analyze の結果。前回 = 次の区切りまで終わっている(endT有り)同じマップ型の区間のうち
+  //  いちばん新しいもの。完了したルートが2つ未満の区間(比べられない)・除外・途中から計測の区間は飛ばす。
+  //  遅れがち = その区間のルート別到達時間(fromStart)が、その区間の完了ルートの平均より遅いルート。
+  //  前回が無い／遅れたルートが無いときは null。
+  function previousWpLag(results, mapType) {
+    if (!mapType || mapType === 'other') return null;
+    for (let i = (results || []).length - 1; i >= 0; i--) {
+      const fr = results[i];
+      if (fr.mapType !== mapType || fr.endT == null || fr.excluded || fr.partialStart) continue;
+      const done = fr.routeStats.filter((st) => st.complete && st.fromStart != null);
+      if (done.length < 2) continue;
+      const avg = done.reduce((s, st) => s + st.fromStart, 0) / done.length;
+      const routes = done.filter((st) => st.fromStart > avg)
+        .map((st) => ({ route: st.route, sec: st.fromStart, excess: st.fromStart - avg }))
+        .sort((p, q) => (q.excess - p.excess) || (p.route - q.route));
+      return routes.length ? { floor: fr.floor, mapType, mapLabel: MAP_LABEL[mapType] || mapType, avg, routes } : null;
+    }
+    return null;
+  }
+
   // マップ型ごと・部屋ごとに「区切りから何秒でチェックされたか」の平均
   function roomStats(floorResults) {
     const by = {};
@@ -321,6 +376,43 @@
     return Object.values(by).sort((p, q) => MAP_TYPES.indexOf(p.mapType) - MAP_TYPES.indexOf(q.mapType));
   }
 
+
+  // ---- 目標ペース（58分で50F）との比較 ----
+  const isBossFloor = (f) => f > 0 && f % BOSS_EVERY === 0;
+  const isNormalFloor = (f) => f >= 1 && f < GOAL_FLOOR && !isBossFloor(f);
+
+  // 階ごとの結果(analyze の戻り)に並べて、ラップ・必要平均との誤差・累積の誤差を返す
+  //  誤差 = ラップ − 必要平均（＋なら遅い）。通常階(1〜49のうち5の倍数でない階)だけが対象。
+  //  ラップが取れない最終区間(lap=null)・除外した区間・途中から計測した区間は誤差に入れない。
+  //  累積は計測(sid)ごとに数える。sid が無ければ全部ひとつの計測として扱う。
+  function lapStats(floorResults, requiredSec) {
+    const req = requiredSec > 0 ? requiredSec : REQUIRED_LAP_SEC;
+    const cum = {};
+    const rows = floorResults.map((fr) => {
+      const boss = isBossFloor(fr.floor);
+      const row = { lap: fr.lap == null ? null : fr.lap, boss, required: null, diff: null, cum: null };
+      if (boss || !isNormalFloor(fr.floor) || fr.lap == null || fr.excluded || fr.partialStart) return row;
+      const k = fr.sid == null ? '' : fr.sid;
+      cum[k] = (cum[k] || 0) + (fr.lap - req);
+      row.required = req; row.diff = fr.lap - req; row.cum = cum[k];
+      return row;
+    });
+    const used = rows.filter((x) => x.diff != null);
+    const summary = used.length ? {
+      n: used.length, required: req,
+      avgLap: used.reduce((s, x) => s + x.lap, 0) / used.length,
+      avgDiff: used.reduce((s, x) => s + x.diff, 0) / used.length,
+      totalDiff: used.reduce((s, x) => s + x.diff, 0),
+    } : null;
+    return { rows, summary };
+  }
+
+  // ＋12秒 / −5秒
+  function fmtSigned(s) {
+    if (s == null || !isFinite(s)) return '—';
+    const r = Math.round(s);
+    return (r < 0 ? '−' : '+') + Math.abs(r) + '秒';
+  }
 
   // ---- 計測中の「遅れがちなルート」とカバー案 ----
   // paceOf: { ルート番号: 1部屋あたり秒数 }（過去の記録から。なければ今の階の実測 → 初期値）
@@ -477,6 +569,38 @@
     return slots.length ? [{ source: 'map', key: 'map', label: '', floors: [], active: true, slots }] : [];
   }
 
+  // ---- 聖域コマンドの読み上げを担当者名にする ----
+  // メッセージ中の「ルート1」「ルート01」を、そのルートの参加者名（複数なら「・」でつなぐ）に置きかえる。
+  // 担当者がいないルートはそのまま残す。「ルート1」と「ルート12」を取り違えないよう、数字の続きは見る
+  function fillRouteNames(message, entries) {
+    const people = {};
+    (entries || []).forEach((e) => {
+      const r = Number(e && e.root) || 0;
+      if (!r || !e.name) return;
+      (people[r] = people[r] || []).push(String(e.name));
+    });
+    Object.values(people).forEach((a) => a.sort((p, q) => p.localeCompare(q, 'ja')));
+    return toHalf(message).replace(/ルート\s*0*(\d{1,2})(?!\d)/g, (all, n) => (people[+n] ? people[+n].join('・') : all));
+  }
+  // 聖域コマンドごとの「書きかえ案」。tpls = { コマンドid: {tpl: もとの文, out: 前に書いた文} }（呼び出し側が覚えておく）
+  //  - 今のメッセージが前に自分で書いた文のままなら、覚えている「もとの文」から作り直す（担当が変わっても追従できる）
+  //  - 違っていたら（手で直された）今のメッセージを新しい「もとの文」にする
+  //  - 空、または「ルート○」が1つも無いときは「ルート1は聖域50、ルート6は聖域40」の形から作る
+  function sanctuaryMessages(commands, entries, tpls) {
+    const out = [];
+    (commands || []).forEach((c) => {
+      const pair = c && parseSanctuaryCommand(c.name);
+      if (!pair || !(c.id >= 0 && c.id <= 9)) return;
+      const rec = (tpls || {})[c.id];
+      const cur = String(c.message || '');
+      let tpl = rec && rec.out === cur ? rec.tpl : cur;
+      if (!/ルート\s*0*\d/.test(toHalf(tpl))) tpl = `ルート${pair[0].route}は聖域${pair[0].room}、ルート${pair[1].route}は聖域${pair[1].room}`;
+      const next = fillRouteNames(tpl, entries);
+      out.push({ id: c.id, name: c.name, old: cur, tpl, next, changed: next !== cur });
+    });
+    return out;
+  }
+
   function fmtSec(s) {
     if (s == null || !isFinite(s)) return '—';
     s = Math.round(s);
@@ -503,8 +627,8 @@
     }).join(',')).join('\r\n');
   }
 
-  const Core = { DEFAULT_OPTS, MAP_TYPES, MAP_LABEL, ROUTE_COUNT, roomNumberFromCell, compactRoutes, readState,
-    countChecked, createRecorder, splitRuns, analyze, aggregate, roomStats, parseSanctuaryCommand, sanctuaryGroups, extractSetup, setupSummary, setupWrites, pacesFromAggregate, endsFromAggregate, liveLag, fmtSec, toCsv };
+  const Core = { TARGET_SEC, REQUIRED_LAP_SEC, NORMAL_FLOOR_COUNT, isBossFloor, isNormalFloor, lapStats, fmtSigned, laggingRoutes, previousWpLag, DEFAULT_OPTS, MAP_TYPES, MAP_LABEL, ROUTE_COUNT, roomNumberFromCell, compactRoutes, readState,
+    countChecked, createRecorder, splitRuns, analyze, aggregate, roomStats, parseSanctuaryCommand, sanctuaryGroups, fillRouteNames, sanctuaryMessages, extractSetup, setupSummary, setupWrites, pacesFromAggregate, endsFromAggregate, liveLag, fmtSec, toCsv };
   if (typeof module !== 'undefined' && module.exports) module.exports = Core;
   root.PharosAnalyzerCore = Core;
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -645,7 +769,7 @@
     const res = C.analyze(s, store.opts, store.overrides[s.id]);
     const cur = res[res.length - 1];
     const last = s.events.filter((e) => e.k === 'R' || e.k === 'M' || (e.k === 'S' && !e.resume)).pop();
-    return { elapsed: (Date.now() - s.startedAt) / 1000, floorStart: last ? last.t : s.startedAt, cur, floors: res.length };
+    return { elapsed: (Date.now() - s.startedAt) / 1000, floorStart: last ? last.t : s.startedAt, cur, floors: res.length, res };
   }
 
   function renderPanel() {
@@ -697,14 +821,22 @@
     if (!Object.keys(st.routes).length) return '<div class="muted">ルートが未設定です</div>';
     const elapsed = info ? (Date.now() - info.floorStart) / 1000 : 0;
     const lag = (() => { const h = pacesFor(st.mapType); return C.liveLag(st, elapsed, h.paces, store.opts, h.ends); })();
-    if (!lag.lagging.length) return '<div class="lagok">遅れているルートなし 👍</div>';
+    const prev = prevWpHtml(st, info);
+    if (!lag.lagging.length) return '<div class="lagok">遅れているルートなし 👍</div>' + prev;
     const rows = lag.lagging.map((p) => {
       const cover = p.helper && p.rooms.length
         ? `<div class="cover">${chip(p.helper, '')} が後ろから <b>${p.rooms.join('→')}</b> <small>(${C.fmtSec(p.eta)}→${C.fmtSec(p.etaAfter)})</small></div>`
         : (p.left.length === 1 ? '' : lag.covers.some((c) => c.free) ? '' : '<div class="cover muted">カバー役は自分のルート中</div>');
       return `<div class="lagrow">${chip(p.route, '')} <span>あと<b>${p.left.length}</b>部屋</span> <span class="eta">末端まで約${C.fmtSec(p.eta)}</span><div class="rem">${p.left.join(' ')}</div>${cover}</div>`;
     }).join('');
-    return `<div class="lagtitle">遅れがち</div>${rows}`;
+    return `<div class="lagtitle">遅れがち</div>${rows}` + prev;
+  }
+  // 今のセッションの中で、前回同じWP(マップ型)を回った区間で遅れがちだったルート。前回が無ければ何も出さない
+  function prevWpHtml(st, info) {
+    const p = info && info.res ? C.previousWpLag(info.res, st.mapType) : null;
+    if (!p) return '';
+    const chips = p.routes.map((r) => chip(r.route, `<small class="slow">${C.fmtSigned(r.excess)}</small>`, { title: `ルート${r.route}: ${C.fmtSec(r.sec)}（前回${p.floor}F・平均 ${C.fmtSec(p.avg)}）` })).join('');
+    return `<div class="prevwp"><div class="lagtitle">前回の${esc(p.mapLabel)}（${p.floor}F）で遅れがち</div>${chips}</div>`;
   }
   function refreshLag() {
     const el = $('#lag'); const v = findView();
@@ -761,6 +893,28 @@
     store.presets.push({ id: 'p' + Date.now().toString(36), name, at: Date.now(), routes: setup.routes, commands: setup.commands });
     ui.presetName = ''; save(true); render(); toast('「' + name + '」を保存しました');
   }
+  // 聖域コマンドの読み上げ文の「ルート1」を、ルートに割り当てられた参加者名にする
+  const sanctTpls = () => (store.ui.sanctTpls = store.ui.sanctTpls || {});
+  async function applySanctNames() {
+    const v = findView(); const b = dbBase();
+    if (!v || !b || !v.joined) { toast('シートに参加してから使ってください'); return; }
+    const list = C.sanctuaryMessages(v.commands, v.entries, sanctTpls());
+    if (!list.length) { toast('「1・6：聖域50/聖域40」の形のコマンドがありません'); return; }
+    const todo = list.filter((x) => x.changed);
+    if (!todo.length) { toast('読み上げはすでに担当者名になっています'); return; }
+    const msg = '聖域コマンドの読み上げを、ルートの担当者名にします。\n\n' + todo.map((x) => `【${x.name}】\n  ${x.old || '(空)'}\n  → ${x.next}`).join('\n\n') + '\n\nシートにいる全員の画面が変わります。よろしいですか？';
+    if (!window.confirm(msg)) return;
+    let okN = 0;
+    for (const x of todo) {
+      try {
+        const r = await fetch(`${b.host}/${b.base}/commands/${x.id}.json`, { method: 'PATCH', body: JSON.stringify({ message: x.next }) });
+        if (!r.ok) throw new Error(r.status);
+        sanctTpls()[x.id] = { tpl: x.tpl, out: x.next };
+        okN++;
+      } catch (e) { save(true); toast('書き込みに失敗しました（' + e.message + '）。' + okN + '/' + todo.length + '件まで反映'); return; }
+    }
+    save(true); toast('読み上げを担当者名にしました（' + okN + '件）。担当が変わったらもう一度押してね');
+  }
   async function applyPreset(id) {
     const pr = store.presets.find((p) => p.id === id); if (!pr) return;
     const v = findView(); const b = dbBase();
@@ -793,6 +947,8 @@
       <button data-act="savepreset" class="primary">今のルートとコマンドを保存</button>
       <label class="btnlike">⬆ 読み込み<input type="file" accept=".json,application/json" data-act="importpresets" hidden></label></div>
       ${rows ? `<table class="tbl"><thead><tr><th>名前</th><th>ルート</th><th>コマンド</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : '<div class="empty">まだ保存した設定がありません。ルートとコマンドを設定してから保存してね。</div>'}
+      <div class="presetbar"><button data-act="sanctnames" title="コマンド名が「1・6：聖域50/聖域40」形式のものについて、メッセージの「ルート1」を担当者名に書きかえる">🔊 聖域の読み上げを担当者名にする</button></div>
+      <p class="note">「聖域の読み上げ」: メッセージ中の「ルート1」を、そのルートに割り当てた参加者名に書きかえます（同じルートが複数人なら「・」でつなぐ）。メッセージが空なら「ルート1は聖域50、ルート6は聖域40」の形から作ります。担当が変わったらもう一度押すと、もとの文から作り直します。</p>
       <p class="note">保存するのはこのシートの「ルート（WP4〜8の線）」と「コマンド（名前・メッセージ・階など）」。書き出したファイルにはコマンドのシートパスワードを入れません。適用すると、同じマップ型のルートとコマンドが上書きされます。</p>`;
   };
 
@@ -820,7 +976,14 @@
 
   function renderFloors(res) {
     if (!res.length) return '<div class="empty">まだ記録がありません。計測開始してからマップでチェックしてね。</div>';
-    const rows = res.map((r) => {
+    const lp = C.lapStats(res);
+    const sgn = (x) => `<small class="${x > 0 ? 'slow' : 'fast'}">${C.fmtSigned(x)}</small>`;
+    const rows = res.map((r, i) => {
+      const L = lp.rows[i];
+      const lapCells = `<td class="mono">${L.lap != null ? C.fmtSec(L.lap) : '—'}</td>
+        <td class="mono">${L.required != null ? C.fmtSec(L.required) : (L.boss ? '<span class="muted">ボス</span>' : '')}</td>
+        <td class="mono">${L.diff != null ? sgn(L.diff) : ''}</td>
+        <td class="mono">${L.cum != null ? sgn(L.cum) : ''}</td>`;
       const routes = r.routeStats.filter((s) => s.done > 0).map((s) => {
         const detail = s.seq.map((room, i) => `${room}: ${s.times[i] ? C.fmtSec((s.times[i] - r.start) / 1000) : '未'}`).join('\n');
         return chip(s.route, `${C.fmtSec(s.fromStart)}${s.complete ? '' : ` <small>${s.done}/${s.rooms}</small>`}`, { dashed: !s.complete, title: `ルート${s.route}（区切りからの時間）\n${detail}` });
@@ -838,12 +1001,17 @@
         <td>${esc(r.mapLabel)}</td>
         <td class="mono">${new Date(r.start).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</td>
         <td class="mono">${C.fmtSec(r.duration)}</td>
+        ${lapCells}
         <td class="mono">${r.doneRooms}</td>
         <td class="routes">${routes}<div>${flags.join('')}${r.idx > 0 ? `<button class="link" data-act="mergeprev" ${k}>↑前の階とまとめる</button>` : ''}</div></td>
       </tr>`;
     }).join('');
-    return `<table class="tbl"><thead><tr><th>集計</th><th>階</th><th>マップ</th><th>開始</th><th>所要</th><th>部屋</th><th>ルート（区切り→そのルート最後のチェック）</th></tr></thead><tbody>${rows}</tbody></table>
-      <p class="note">時間は「リセット（または ⏭）した瞬間」から「そのルートの部屋が最後にチェックされた瞬間」まで。点線は未完了のルート。チップにマウスを乗せると部屋ごとの時間が出ます。</p>`;
+    const sm = lp.summary;
+    const summary = sm
+      ? `<div class="paceSummary">目標 ${C.fmtSec(C.TARGET_SEC)} で50F → 通常階の必要平均 <b>${C.fmtSec(sm.required)}</b>（${C.NORMAL_FLOOR_COUNT}階）。この表の通常階 ${sm.n}階: 平均ラップ <b>${C.fmtSec(sm.avgLap)}</b> ${sgn(sm.avgDiff)} ／ 累積 ${sgn(sm.totalDiff)}</div>`
+      : `<div class="paceSummary muted">目標 ${C.fmtSec(C.TARGET_SEC)} で50F → 通常階の必要平均 ${C.fmtSec(C.REQUIRED_LAP_SEC)}。誤差を出せる通常階（次の区切りまで終わった階）がまだありません。</div>`;
+    return `${summary}<table class="tbl"><thead><tr><th>集計</th><th>階</th><th>マップ</th><th>開始</th><th>所要</th><th title="区切り→次の区切り">ラップ</th><th title="目標÷通常階数">必要</th><th title="ラップ−必要平均（＋は遅い）">誤差</th><th title="通常階の誤差の合計（計測ごと）">累積</th><th>部屋</th><th>ルート（区切り→そのルート最後のチェック）</th></tr></thead><tbody>${rows}</tbody></table>
+      <p class="note">ラップは「区切り→次の区切り」（最後の区間は次の区切りが無いので出ません）。必要平均と誤差は通常階のみで、5の倍数のボス階はラップだけです。誤差が＋なら目標より遅れ。時間は「リセット（または ⏭）した瞬間」から「そのルートの部屋が最後にチェックされた瞬間」まで。点線は未完了のルート。チップにマウスを乗せると部屋ごとの時間が出ます。</p>`;
   }
 
   function renderRoutes(res) {
@@ -851,7 +1019,11 @@
     if (!ag.length) return '<div class="empty">集計できるルートがまだありません（完了したルートが必要です）。</div>';
     const byType = {};
     ag.forEach((a) => { (byType[a.mapType] = byType[a.mapType] || []).push(a); });
-    return Object.keys(byType).map((mt) => {
+    // 遅れているルート（完了したルートだけ。「未完了も含める」には影響されない）
+    const lagging = C.laggingRoutes(C.aggregate(res, { includeIncomplete: false }));
+    const lagBlock = lagging.length ? `<div class="lagbox"><h3>遅れているルート <small>全体平均より遅い順・完了したルートのみ</small></h3>${lagging.map((g) => `<div class="lagline"><b>${esc(g.mapLabel)}</b> <small>全体平均 ${C.fmtSec(g.avgAll)}</small> ${
+      g.routes.length ? g.routes.map((r) => chip(r.route, `<small class="slow">${C.fmtSigned(r.excess)}</small>`, { title: `ルート${r.route}: 平均 ${C.fmtSec(r.avg)}（${r.n}回）` })).join('') : '<span class="muted">遅れているルートなし</span>'}</div>`).join('')}</div>` : '';
+    return lagBlock + Object.keys(byType).map((mt) => {
       const list = byType[mt];
       const max = Math.max(...list.map((a) => a.max));
       const avgAll = list.reduce((s, a) => s + a.avg, 0) / list.length;
@@ -991,6 +1163,7 @@
       case 'marker': marker(); break;
       case 'savepreset': savePreset(); break;
       case 'applypreset': applyPreset(t.dataset.id); break;
+      case 'sanctnames': applySanctNames(); break;
       case 'delpreset': store.presets = store.presets.filter((p) => p.id !== t.dataset.id); save(true); renderModal(); break;
       case 'renamepreset': {
         const p = store.presets.find((x) => x.id === t.dataset.id); if (!p) break;
@@ -1210,6 +1383,11 @@
     .cell .no i{font-style:normal;font-size:9px;border-radius:3px;padding:0 3px;color:#1c2230}
     .cell b{display:block;font-size:12px;font-variant-numeric:tabular-nums;text-align:right}
     .lag{margin-top:6px;border-top:1px solid #eceff4;padding-top:5px}
+    .prevwp{margin-top:4px;padding-top:3px;border-top:1px dashed #d9dde6}
+    .lagbox{background:#fff6f4;border-radius:6px;padding:4px 8px 6px;margin-bottom:8px}
+    .lagbox h3{margin:2px 0 4px}
+    .lagline{padding:2px 0}
+    .paceSummary{font-size:12px;background:#f5f7fb;border-radius:6px;padding:5px 8px;margin-bottom:6px}
     .lagtitle{font-size:10.5px;color:#6b7280;margin-bottom:2px}
     .lagok{font-size:11.5px;color:#2e7d32}
     .lagrow{padding:3px 0;border-bottom:1px dashed #eceff4;font-size:11.5px}
