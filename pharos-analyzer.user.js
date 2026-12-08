@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ファロス計測アナライザー
 // @namespace    https://github.com/foxnine101-ux/pharos-analyzer
-// @version      0.4.3
+// @version      0.4.4
 // @description  やっぱROのファロス燈台マッピングで、階ごと・ルートごとの所要時間を記録して分析する
 // @updateURL    https://foxnine101-ux.github.io/pharos-analyzer-dist/pharos-analyzer.user.js
 // @downloadURL  https://foxnine101-ux.github.io/pharos-analyzer-dist/pharos-analyzer.user.js
@@ -601,6 +601,24 @@
     return out;
   }
 
+  // ---- コマンドの並び替え ----
+  // from 番目の行を to 番目へ移し、間の行は詰める。マップは「番号(id)=何行目か」なので番号を振り直す。
+  // 戻り値: body = シートに書く10件（floors は文字列） / order[新しい位置] = もとの位置。動かせないときは null
+  function reorderCommands(commands, from, to) {
+    const n = (commands || []).length;
+    if (n !== 10 || from === to || ![from, to].every((i) => Number.isInteger(i) && i >= 0 && i < n)) return null;
+    const order = commands.map((c, i) => i);
+    order.splice(to, 0, order.splice(from, 1)[0]);
+    const body = order.map((old, id) => {
+      const c = commands[old] || {};
+      const o = { id };
+      COMMAND_FIELDS.forEach((k) => { o[k] = c[k] == null ? (k.match(/^(download|leverGuard|shortcut|foundTreasure)/) ? false : '') : c[k]; });
+      o.floors = Array.isArray(c.floors) ? c.floors.join(',') : String(c.floors || '');
+      return o;
+    });
+    return { body, order };
+  }
+
   function fmtSec(s) {
     if (s == null || !isFinite(s)) return '—';
     s = Math.round(s);
@@ -628,7 +646,7 @@
   }
 
   const Core = { TARGET_SEC, REQUIRED_LAP_SEC, NORMAL_FLOOR_COUNT, isBossFloor, isNormalFloor, lapStats, fmtSigned, laggingRoutes, previousWpLag, DEFAULT_OPTS, MAP_TYPES, MAP_LABEL, ROUTE_COUNT, roomNumberFromCell, compactRoutes, readState,
-    countChecked, createRecorder, splitRuns, analyze, aggregate, roomStats, parseSanctuaryCommand, sanctuaryGroups, fillRouteNames, sanctuaryMessages, extractSetup, setupSummary, setupWrites, pacesFromAggregate, endsFromAggregate, liveLag, fmtSec, toCsv };
+    countChecked, createRecorder, splitRuns, analyze, aggregate, roomStats, parseSanctuaryCommand, sanctuaryGroups, fillRouteNames, sanctuaryMessages, reorderCommands, extractSetup, setupSummary, setupWrites, pacesFromAggregate, endsFromAggregate, liveLag, fmtSec, toCsv };
   if (typeof module !== 'undefined' && module.exports) module.exports = Core;
   root.PharosAnalyzerCore = Core;
 })(typeof window !== 'undefined' ? window : globalThis);
@@ -915,6 +933,70 @@
     }
     save(true); toast('読み上げを担当者名にしました（' + okN + '件）。担当が変わったらもう一度押してね');
   }
+  // ---------- コマンドの並び替え（マップのコマンド一覧を、名前をつかんでドラッグ） ----------
+  // 読み上げは一覧の上から順なので、行を入れ替えて10件まとめて書く。Vue の要素は足さず、属性だけ付ける
+  const cmdRows = () => [...document.querySelectorAll('.commandline')];
+  const cmdDragStyle = document.createElement('style');
+  cmdDragStyle.textContent = '[data-pharos-grab]{cursor:grab;user-select:none}'
+    + '[data-pharos-grab]::before{content:"↕ ";opacity:.55;font-weight:700}'
+    + '[data-pharos-drop="up"]{box-shadow:inset 0 3px 0 #2f6fde}[data-pharos-drop="down"]{box-shadow:inset 0 -3px 0 #2f6fde}';
+  document.head.appendChild(cmdDragStyle);
+  let dragFrom = -1, reordering = false;
+  function updateCmdDrag() {
+    cmdRows().forEach((row) => {
+      const name = row.querySelector('.commandname');
+      if (!name || name.hasAttribute('data-pharos-grab')) return;
+      name.setAttribute('data-pharos-grab', '');
+      name.setAttribute('draggable', 'true');
+      name.title = 'つかんで上下に動かすと順番が変わります（シートの全員に反映）';
+    });
+  }
+  const clearDrop = () => document.querySelectorAll('[data-pharos-drop]').forEach((e) => e.removeAttribute('data-pharos-drop'));
+  const rowIndexOf = (target) => {
+    const el = target && (target.nodeType === 1 ? target : target.parentElement);
+    const row = el && el.closest('.commandline');
+    return row ? cmdRows().indexOf(row) : -1;
+  };
+  document.addEventListener('dragstart', (ev) => {
+    const el = ev.target.nodeType === 1 ? ev.target : ev.target.parentElement;
+    dragFrom = el && el.closest('[data-pharos-grab]') ? rowIndexOf(el) : -1;
+    if (dragFrom >= 0) { ev.dataTransfer.effectAllowed = 'move'; ev.dataTransfer.setData('text/plain', String(dragFrom + 1)); }
+  });
+  document.addEventListener('dragover', (ev) => {
+    if (dragFrom < 0) return;
+    const to = rowIndexOf(ev.target);
+    clearDrop();
+    if (to < 0) return;
+    ev.preventDefault();
+    if (to !== dragFrom) cmdRows()[to].setAttribute('data-pharos-drop', to < dragFrom ? 'up' : 'down');
+  });
+  document.addEventListener('drop', (ev) => {
+    if (dragFrom < 0) return;
+    const to = rowIndexOf(ev.target);
+    if (to >= 0) { ev.preventDefault(); moveCommand(dragFrom, to); }
+    dragFrom = -1; clearDrop();
+  });
+  document.addEventListener('dragend', () => { dragFrom = -1; clearDrop(); });
+  async function moveCommand(from, to) {
+    if (from === to) return;
+    const v = findView(); const b = dbBase();
+    if (!v || !b || !v.joined) { toast('シートに参加してから並び替えてください'); return; }
+    if (reordering) { toast('前の並び替えを書き込み中です'); return; }
+    const r = C.reorderCommands(v.commands, from, to);
+    if (!r) return;
+    reordering = true;
+    try {
+      const res = await fetch(`${b.host}/${b.base}/commands.json`, { method: 'PUT', body: JSON.stringify(r.body) });
+      if (!res.ok) throw new Error(res.status);
+      // 読み上げの「もとの文」の覚えも、行といっしょに引っ越す
+      const old = sanctTpls(); const next = {};
+      r.order.forEach((was, now) => { if (old[was]) next[now] = old[was]; });
+      store.ui.sanctTpls = next; save(true);
+      toast(`「${r.body[to].name || '名称未設定'}」を ${from + 1} 番目から ${to + 1} 番目に移しました`);
+    } catch (e) { toast('並び替えの書き込みに失敗しました（' + e.message + '）'); }
+    reordering = false;
+  }
+
   async function applyPreset(id) {
     const pr = store.presets.find((p) => p.id === id); if (!pr) return;
     const v = findView(); const b = dbBase();
@@ -1289,7 +1371,7 @@
     shadow.appendChild(big);
     render();
     setInterval(updateBigFloor, 200);
-    setInterval(() => { try { updateSanctuary(); } catch (e) { console.warn('[pharos-analyzer]', e); } }, 500);
+    setInterval(() => { try { updateSanctuary(); updateCmdDrag(); } catch (e) { console.warn('[pharos-analyzer]', e); } }, 500);
     // 計測中にページを読み込み直した → 続きから
     const wait = setInterval(() => {
       if (!findView()) return;
